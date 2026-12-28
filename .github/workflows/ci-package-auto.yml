@@ -1,0 +1,174 @@
+name: package-auto
+
+# Push-triggered equivalent of the official "package" workflow_dispatch run.
+# Pins are the v1.0.2 tag companion commits from configs/companion-pins.toml.
+# Target: Xiaomi Pad 6S Pro (sheng) 12+256, 16k page size, 12gb RAM map.
+# Seed 94c9fad4 replaces the public default 00000001.
+
+on:
+  push:
+    branches: [build-v102]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-auto
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: e839161d2405ef2fcb4bea26ba72e6203aabc1bf
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 6e484f522ef620d1fa93a58a32f3f27ea054b43e
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+          key: data-seed-v3-3ac763901d1d938c-macos-16k
+
+      - name: package
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: 94c9fad4
+          UNIXNU_LAB_PASSWORD: password
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh --os macos --page-size 16k --ram 12gb \
+            --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr') != ''
+        with:
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+          key: data-seed-v3-3ac763901d1d938c-macos-16k
+
+      - name: installation seed backup
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-seed-macos-16k
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-macos-16k-12gb
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot*.img
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/payload/payload.img
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json
+
+      - name: publish images as release assets
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WD="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          ASSETS=()
+          for f in "$WD"/boot/boot*.img "$WD"/payload/payload.img "$WD"/kernel/kernel.macho \
+                   "$WD"/package.manifest.json "$WD"/runtime/data.dbr "$WD"/runtime/inputs.json; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
+          [ ${#ASSETS[@]} -gt 0 ] || { echo "No assets to publish"; exit 0; }
+          TAG="auto-${{ github.run_id }}"
+          gh release create "$TAG" "${ASSETS[@]}" --repo "${{ github.repository }}" \
+            --title "UniXNU sheng package $TAG" \
+            --notes "Automated package: v1.0.2 pins, macos-27.3-26C5035r, 16k, 12gb, seed 94c9fad4"
