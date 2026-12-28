@@ -8,23 +8,32 @@ jobs:
   sync-tags:
     runs-on: ubuntu-latest
     steps:
-      - name: create upstream release tags
+      - uses: actions/checkout@v4
+      - name: sync tags and write diagnostics
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
-          for pair in \
-            "v1.0.0 57c106525f340cb869d4f6f98501bc7a1fcbc054" \
-            "v1.0.1 9214e84fac52828652912210aa9cd185063a399b" \
-            "v1.0.2 4cc1f37b9bced1ab70f0079b0ad212f45c7523c2"
-          do
-            set -- $pair
-            tag="$1"
-            sha="$2"
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-              echo "exists: $tag"
-            else
-              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
-                -f "ref=refs/tags/$tag" -f "sha=$sha"
-            fi
-          done
+          {
+            echo "repo=$GITHUB_REPOSITORY token_len=${#GH_TOKEN}"
+            gh --version 2>&1 | head -2
+            for pair in \
+              "v1.0.0 57c106525f340cb869d4f6f98501bc7a1fcbc054" \
+              "v1.0.1 9214e84fac52828652912210aa9cd185063a399b" \
+              "v1.0.2 4cc1f37b9bced1ab70f0079b0ad212f45c7523c2"
+            do
+              set -- $pair
+              tag="$1"
+              sha="$2"
+              echo "=== $tag ($sha) ==="
+              echo "-- GET --"
+              gh api -i "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1 | head -20 || true
+              echo "-- POST --"
+              gh api -i -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" 2>&1 | head -30 || true
+            done
+          } > tmp-sync-diag.txt 2>&1
+          cat tmp-sync-diag.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tmp-sync-diag.txt
+          git commit -m "chore: tmp sync diagnostics [skip ci]" || true
+          git push origin HEAD:main || true
