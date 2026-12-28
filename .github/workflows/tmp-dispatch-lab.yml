@@ -13,5 +13,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run macos-lab.yml --repo "$GITHUB_REPOSITORY" --ref v1.0.2 \
-            -f page_size=16k -f ram=12gb -f root_storage=true -f export_build_inputs=false
+          for i in 1 2 3; do
+            echo "attempt $i"
+            if OUT=$(gh workflow run macos-lab.yml --repo "$GITHUB_REPOSITORY" --ref v1.0.2 \
+              -f page_size=16k -f ram=12gb -f root_storage=true -f export_build_inputs=false 2>&1); then
+              echo "dispatch ok: $OUT"
+              exit 0
+            fi
+            echo "attempt $i failed: $OUT"
+            echo "::warning::attempt $i failed: $OUT"
+            sleep 8
+          done
+          echo "::error::all dispatch attempts failed: $OUT"
+          exit 1
